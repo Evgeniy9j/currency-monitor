@@ -1,0 +1,27 @@
+services:
+  cli:
+    build: .
+    container_name: currency-monitor-cli
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./output:/app/output
+      - ./config.yaml:/app/config.yaml:ro
+    command: ["analyze", "--source", "frankfurter"]
+
+  scheduler:
+    build: .
+    container_name: currency-monitor-scheduler
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./output:/app/output
+      - ./config.yaml:/app/config.yaml:ro
+    command: ["schedule", "--source", "all", "--daily-time", "09:30", "--days", "30"]
