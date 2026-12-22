@@ -10,6 +10,9 @@ venv/
 
 # Environment & secrets
 .env
+.env.*
+!.env.example
+*.bak
 
 # Runtime artifacts
 data/
