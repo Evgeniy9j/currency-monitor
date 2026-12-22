@@ -20,6 +20,9 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -40,6 +43,10 @@ LOG_PATH = ROOT / "logs" / "currency_monitor.log"
 OUTPUT_DIR = ROOT / "output"
 CHARTS_DIR = OUTPUT_DIR / "charts"
 ENV_PATH = ROOT / ".env"
+CONFIG_PATH = ROOT / "config.yaml"
+
+# Порт, на котором работает панель (используется в демо-действиях)
+PANEL_PORT = 8080
 
 FETCH_SOURCES = ("all", "frankfurter", "cbr", "cbr_html", "cbr_xml")
 DATA_SOURCES = ("frankfurter", "cbr_html", "cbr_xml")
@@ -110,6 +117,77 @@ def cli_base() -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Классификация ошибок выполнения (для показа на панели)
+# --------------------------------------------------------------------------- #
+
+_ERROR_KEYWORDS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "telegram",
+        "Ошибка отправки в Telegram",
+        "Проверьте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в блоке Telegram и доступ к api.telegram.org.",
+        ("telegram",),
+    ),
+    (
+        "timeout",
+        "Таймаут: источник не ответил вовремя",
+        "Источник медленный или недоступен. Проверьте интернет, повторите загрузку "
+        "или увеличьте http.timeout_seconds в config.yaml.",
+        ("таймаут", "timed out", "timeout"),
+    ),
+    (
+        "network",
+        "Нет соединения с источником (сеть недоступна)",
+        "Проверьте интернет / VPN / прокси и повторите загрузку. "
+        "Кнопка «Проверить связь» покажет доступность источников.",
+        (
+            "сбой сети", "connection", "name or service", "name resolution", "unreachable",
+            "no route to host", "max retries exceeded", "failed to establish",
+        ),
+    ),
+    (
+        "format",
+        "Неожиданный формат ответа источника",
+        "Источник вернул не тот JSON/HTML/XML, который ожидался: изменился формат "
+        "или ответ подменён прокси/капчей.",
+        (
+            "unexpectedformat", "parseerror", "некорректный json", "некорректный xml",
+            "не найдена таблица", "неожиданном формате", "отсутствует", "не удалось извлечь",
+        ),
+    ),
+    (
+        "validation",
+        "Команда отклонена проверкой параметров",
+        "Проверьте параметры в форме слева — панель передаёт их в CLI без изменений.",
+        ("invalid value", "неизвестное действие", "недопустим", "error:"),
+    ),
+)
+
+
+def classify_error(lines: list[str]) -> dict | None:
+    """Определить тип ошибки по выводу CLI и вернуть человекочитаемое описание."""
+    error_lines: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("$") or line.startswith("###"):
+            continue
+        if ("[ERROR]" in line or "Error:" in line or "| ERROR" in line
+                or "Traceback" in line or "Попытка" in line):
+            error_lines.append(line)
+    if not error_lines:
+        return None
+    text = "\n".join(error_lines).lower()
+    for kind, title, hint, keywords in _ERROR_KEYWORDS:
+        if any(keyword in text for keyword in keywords):
+            return {"kind": kind, "title": title, "hint": hint, "details": error_lines[-8:]}
+    return {
+        "kind": "unknown",
+        "title": "Команда завершилась с ошибкой",
+        "hint": "Подробности — в консоли выполнения ниже.",
+        "details": error_lines[-8:],
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Фоновые задачи (запуск CLI-команд)
 # --------------------------------------------------------------------------- #
 
@@ -118,7 +196,7 @@ def cli_base() -> list[str]:
 class Job:
     id: int
     title: str
-    steps: list[tuple[str, list[str]]]
+    steps: list[tuple[str, list[str], dict[str, str] | None]]
     status: str = "queued"  # queued | running | success | failed | cancelled
     started_at: str | None = None
     finished_at: str | None = None
@@ -134,6 +212,7 @@ class Job:
 
     def snapshot(self, with_lines: bool = True) -> dict:
         with self.lock:
+            error = classify_error(self.lines) if self.status == "failed" else None
             data: dict = {
                 "id": self.id,
                 "title": self.title,
@@ -142,10 +221,24 @@ class Job:
                 "finished_at": self.finished_at,
                 "returncode": self.returncode,
                 "lines_count": len(self.lines),
+                "error": error,
             }
             if with_lines:
                 data["lines"] = list(self.lines)
             return data
+
+
+def _normalize_steps(
+    steps: list[tuple],
+) -> list[tuple[str, list[str], dict[str, str] | None]]:
+    """Привести шаги к формату (название, команда, доп. env)."""
+    normalized: list[tuple[str, list[str], dict[str, str] | None]] = []
+    for step in steps:
+        title = str(step[0])
+        cmd = list(step[1])
+        extra_env = dict(step[2]) if len(step) > 2 and step[2] else None
+        normalized.append((title, cmd, extra_env))
+    return normalized
 
 
 _JOBS: dict[int, Job] = {}
@@ -154,10 +247,10 @@ _JOBS_LOCK = threading.Lock()
 _JOB_SEQ = 1
 
 
-def register_job(title: str, steps: list[tuple[str, list[str]]]) -> Job:
+def register_job(title: str, steps: list[tuple]) -> Job:
     global _JOB_SEQ
     with _JOBS_LOCK:
-        job = Job(id=_JOB_SEQ, title=title, steps=steps)
+        job = Job(id=_JOB_SEQ, title=title, steps=_normalize_steps(steps))
         _JOB_SEQ += 1
         _JOBS[job.id] = job
         _JOBS_ORDER.append(job.id)
@@ -190,15 +283,20 @@ def execute_job(job: Job) -> None:
     job.add_line(f"### {job.title} ({now_str()})")
     failed: int = 0
     try:
-        for title, cmd in job.steps:
+        for title, cmd, extra_env in job.steps:
             if job.cancel_requested:
                 break
             job.add_line(f"$ {' '.join(cmd)}")
+            if extra_env:
+                job.add_line("  (переопределения env: " + ", ".join(f"{k}={v}" for k, v in extra_env.items()) + ")")
+            env = cli_env()
+            if extra_env:
+                env.update(extra_env)
             try:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(ROOT),
-                    env=cli_env(),
+                    env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -231,7 +329,7 @@ def execute_job(job: Job) -> None:
         job.add_line(f"### Завершено: статус={job.status}, код={failed} ({job.finished_at})")
 
 
-def start_job(title: str, steps: list[tuple[str, list[str]]]) -> Job:
+def start_job(title: str, steps: list[tuple]) -> Job:
     job = register_job(title, steps)
     job.status = "running"
     job.started_at = now_str()
@@ -441,6 +539,61 @@ def build_steps(action: str, params: dict) -> tuple[str, list[tuple[str, list[st
         ]
         return "Полный цикл", steps
 
+    if action == "demo-unknown-source":
+        return "Демо ошибки: неизвестный источник", [
+            ("fetch unknown_src", base + ["fetch", "--source", "unknown_src"]),
+        ]
+
+    if action == "demo-bad-export":
+        return "Демо ошибки: неверный формат экспорта", [
+            ("export xml", base + ["export", "--format", "xml", "--source", "frankfurter",
+                                   "--output", "output/report.xml"]),
+        ]
+
+    if action == "demo-bad-telegram":
+        env = {
+            "TELEGRAM_ENABLED": "true",
+            "TELEGRAM_BOT_TOKEN": "000000000:INVALID_TOKEN_DEMO",
+            "TELEGRAM_CHAT_ID": "123456",
+        }
+        return "Демо ошибки: неверный токен Telegram", [
+            ("notify", base + ["notify", "--source", "frankfurter"], env),
+        ]
+
+    if action == "demo-offline":
+        env = {
+            "CURRENCY_MONITOR_FRANKFURTER_URL": "http://127.0.0.1:9",
+            "CURRENCY_MONITOR_CACHE_ENABLED": "false",
+            "CURRENCY_MONITOR_HTTP_TIMEOUT": "3",
+            "CURRENCY_MONITOR_HTTP_RETRIES": "1",
+        }
+        return "Демо ошибки: нет сети (хост недоступен)", [
+            ("fetch frankfurter", base + ["fetch", "--source", "frankfurter", "--days", "1", "--no-cache"], env),
+        ]
+
+    if action == "demo-timeout":
+        env = {
+            "CURRENCY_MONITOR_FRANKFURTER_URL": "http://192.0.2.1:81",
+            "CURRENCY_MONITOR_CACHE_ENABLED": "false",
+            "CURRENCY_MONITOR_HTTP_TIMEOUT": "1.5",
+            "CURRENCY_MONITOR_HTTP_RETRIES": "1",
+            "CURRENCY_MONITOR_HTTP_BACKOFF": "0.1",
+        }
+        return "Демо ошибки: таймаут источника", [
+            ("fetch frankfurter", base + ["fetch", "--source", "frankfurter", "--days", "1", "--no-cache"], env),
+        ]
+
+    if action in ("demo-format", "demo-bad-format"):
+        env = {
+            "CURRENCY_MONITOR_FRANKFURTER_URL": f"http://127.0.0.1:{PANEL_PORT}/demo/bad-frankfurter",
+            "CURRENCY_MONITOR_CACHE_ENABLED": "false",
+            "CURRENCY_MONITOR_HTTP_TIMEOUT": "5",
+            "CURRENCY_MONITOR_HTTP_RETRIES": "1",
+        }
+        return "Демо ошибки: неожиданный формат ответа", [
+            ("fetch frankfurter", base + ["fetch", "--source", "frankfurter", "--days", "1", "--no-cache"], env),
+        ]
+
     raise ValueError(f"Неизвестное действие: {action!r}")
 
 
@@ -622,6 +775,96 @@ def update_telegram_settings(params: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Проверка доступности источников (для отображения на панели)
+# --------------------------------------------------------------------------- #
+
+
+def _source_urls() -> dict[str, str]:
+    """URL источников из config.yaml (простое чтение, без PyYAML)."""
+    urls = {
+        "frankfurter": "https://api.frankfurter.dev/v1",
+        "cbr_html": "https://www.cbr.ru/currency_base/daily/",
+        "telegram": "https://api.telegram.org",
+    }
+    if CONFIG_PATH.exists():
+        text = CONFIG_PATH.read_text(encoding="utf-8", errors="replace")
+        for name, pattern in (
+            ("frankfurter", r"base_url:\s*\"?([^\"\s]+)"),
+            ("cbr_html", r"html_url:\s*\"?([^\"\s]+)"),
+            ("telegram", r"api_base_url:\s*\"?([^\"\s]+)"),
+        ):
+            match = re.search(pattern, text)
+            if match:
+                urls[name] = match.group(1).strip()
+    return urls
+
+
+def _check_url(name: str, url: str, timeout: float = 5.0) -> dict:
+    started = time.monotonic()
+    result: dict = {
+        "name": name,
+        "url": url,
+        "ok": False,
+        "reachable": False,
+        "status": None,
+        "error": None,
+        "elapsed_ms": 0,
+    }
+    request = urllib.request.Request(url, method="GET", headers={"User-Agent": "CurrencyMonitorPanel/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result["status"] = int(response.status)
+            response.read(512)
+            result["reachable"] = True
+            result["ok"] = True
+    except urllib.error.HTTPError as exc:
+        # Хост ответил — значит он доступен, просто статус не 2xx/3xx
+        result["status"] = int(exc.code)
+        result["reachable"] = True
+        result["ok"] = 200 <= int(exc.code) < 400
+        result["error"] = f"HTTP {exc.code}"
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            result["error"] = f"Таймаут ({timeout:g} с)"
+        else:
+            result["error"] = f"Нет соединения: {reason}"
+    except TimeoutError:
+        result["error"] = f"Таймаут ({timeout:g} с)"
+    except Exception as exc:  # pragma: no cover - защита от неожиданных ошибок
+        result["error"] = str(exc)
+    result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    return result
+
+
+def netcheck(timeout: float = 5.0) -> dict:
+    """Параллельно проверить доступность источников данных и Telegram."""
+    targets = list(_source_urls().items())
+    results: list[dict] = [
+        {"name": name, "url": url, "ok": False, "reachable": False,
+         "status": None, "error": "нет ответа", "elapsed_ms": 0}
+        for name, url in targets
+    ]
+
+    def worker(index: int, name: str, url: str) -> None:
+        results[index] = _check_url(name, url, timeout)
+
+    threads = [
+        threading.Thread(target=worker, args=(i, name, url), daemon=True, name=f"netcheck-{name}")
+        for i, (name, url) in enumerate(targets)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout + 2.0)
+    return {
+        "checked_at": now_str(),
+        "internet": any(bool(item.get("reachable")) for item in results),
+        "results": results,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # HTML/CSS/JS интерфейс (без внешних CDN)
 # --------------------------------------------------------------------------- #
 
@@ -697,6 +940,20 @@ td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
 .muted{color:var(--muted);font-size:12px;}
 h3{margin:14px 0 6px;font-size:13px;color:var(--text);font-weight:600;}
 h3:first-child{margin-top:0;}
+[hidden]{display:none!important;}
+.alert{margin-bottom:10px;padding:10px 12px;border-radius:8px;border:1px solid var(--err);
+  background:#2a1114;color:#ffd7d5;font-size:13px;}
+.alert b{display:block;font-size:13.5px;margin-bottom:3px;color:#ff9c94;}
+.alert .hint{color:#ffb3ac;font-size:12px;line-height:1.4;}
+.alert pre{margin-top:8px;background:#1b0d0f;border-color:#5a2127;color:#ffd7d5;max-height:130px;}
+.alert.network b{color:#ffb86c;}
+.alert .kind{float:right;font-size:11px;color:#ff9c94;opacity:.85;}
+.ok-row{display:flex;gap:8px;align-items:center;padding:4px 0;font-size:12.5px;border-bottom:1px solid var(--border);}
+.ok-row:last-child{border-bottom:none;}
+.dot{width:9px;height:9px;border-radius:50%;flex:none;}
+.dot.green{background:var(--ok);} .dot.yellow{background:var(--warn);} .dot.red{background:var(--err);}
+.ok-row .name{font-weight:600;min-width:96px;}
+.ok-row .meta{color:var(--muted);font-size:11.5px;margin-left:auto;text-align:right;}
 </style>
 </head>
 """
@@ -808,6 +1065,22 @@ HTML_BODY = """<body>
       <code>python -m currency_monitor schedule --source all --daily-time 09:30</code></p>
   </section>
 
+  <section class="card">
+    <h2>Проверка обработки ошибок</h2>
+    <p class="muted" style="margin:0 0 8px">Каждая кнопка запускает реальный сбойный сценарий — ошибка
+      появится в красном блоке «Выполнение» с пояснением и деталями.</p>
+    <div class="row">
+      <button id="demo_offline" title="Недоступный хост 127.0.0.1:9">Нет сети</button>
+      <button id="demo_timeout" title="Неотвечающий хост 192.0.2.1">Таймаут</button>
+      <button id="demo_format" title="Источник вернёт HTML вместо JSON">Неожиданный формат</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="demo_unknown_source">Неизвестный источник</button>
+      <button id="demo_bad_export">Неверный формат экспорта</button>
+      <button id="demo_bad_telegram">Неверный токен Telegram</button>
+    </div>
+  </section>
+
  </div>
 """
 
@@ -816,11 +1089,21 @@ HTML_BODY += """
 
   <section class="card">
     <h2>Выполнение <span id="job_state"></span></h2>
+    <div id="alert" class="alert" hidden></div>
     <pre id="console">Пока ничего не запускалось.</pre>
     <div class="row" style="margin-top:8px">
       <button id="cancel_job" hidden>Остановить</button>
       <button id="clear_console">Очистить консоль</button>
     </div>
+  </section>
+
+  <section class="card">
+    <h2>Связь с источниками</h2>
+    <div class="row">
+      <button id="run_netcheck">Проверить связь</button>
+      <span class="muted" id="netcheck_meta"></span>
+    </div>
+    <div id="netcheck" class="scroll" style="margin-top:8px"><span class="muted">Проверка не выполнялась.</span></div>
   </section>
 
   <section class="card">
@@ -883,11 +1166,46 @@ function toast(message, ok) {
 }
 
 async function api(path, options) {
-  const resp = await fetch(path, options);
+  let resp = null;
+  try {
+    resp = await fetch(path, options);
+  } catch (err) {
+    showPanelOffline();
+    throw new Error("Панель недоступна: сервер остановлен или соединение потеряно");
+  }
   let data = null;
   try { data = await resp.json(); } catch (e) { data = {error: "Некорректный ответ сервера"}; }
   if (!resp.ok) throw new Error((data && data.error) ? data.error : ("HTTP " + resp.status));
   return data;
+}
+
+function clearAlert() {
+  const box = $("alert");
+  box.hidden = true;
+  box.innerHTML = "";
+}
+
+function showPanelOffline() {
+  const box = $("alert");
+  box.className = "alert network";
+  box.innerHTML = '<span class="kind">панель</span>' +
+    "<b>Панель недоступна</b>" +
+    '<div class="hint">Не удаётся связаться с локальным сервером панели: он остановлен или порт закрыт. ' +
+    "Запустите <code>python3 web_panel.py</code> заново и обновите страницу.</div>";
+  box.hidden = false;
+}
+
+function renderAlert(error) {
+  const box = $("alert");
+  if (!error) { clearAlert(); return; }
+  const kind = error.kind || "error";
+  const details = (error.details || []).map((line) => esc(line)).join("\n");
+  box.className = "alert" + (kind === "network" || kind === "timeout" ? " network" : "");
+  box.innerHTML = '<span class="kind">' + esc(kind) + "</span>" +
+    "<b>" + esc(error.title || "Ошибка") + "</b>" +
+    '<div class="hint">' + esc(error.hint || "") + "</div>" +
+    (details ? "<pre>" + details + "</pre>" : "");
+  box.hidden = false;
 }
 
 async function runAction(action, params) {
@@ -922,9 +1240,17 @@ async function pollJob() {
     if (job.status !== "running" && job.status !== "queued") {
       stopPolling();
       refreshAll();
-      if (job.status === "success") toast("Готово: " + job.title, true);
-      else if (job.status === "failed") toast("Ошибка (код " + job.returncode + ") — смотрите консоль.");
-      else toast("Задача остановлена.");
+      if (job.status === "success") {
+        toast("Готово: " + job.title, true);
+      } else if (job.status === "failed") {
+        const title = (job.error && job.error.title) ? job.error.title : ("Ошибка (код " + job.returncode + ")");
+        toast(title + " — подробности в красном блоке над консолью.");
+        if (job.error && ["network", "timeout", "format"].indexOf(job.error.kind) !== -1) {
+          loadNetcheck();
+        }
+      } else {
+        toast("Задача остановлена.");
+      }
     }
   } catch (err) {
     stopPolling();
@@ -932,7 +1258,7 @@ async function pollJob() {
 }
 
 function setButtonsDisabled(disabled) {
-  document.querySelectorAll("button[id^='run_'], [data-action]").forEach((btn) => {
+  document.querySelectorAll("button[id^='run_'], button[id^='demo_'], [data-action]").forEach((btn) => {
     btn.disabled = disabled;
   });
 }
@@ -946,6 +1272,12 @@ function renderJob(job) {
   $("job_state").innerHTML = '<span class="state ' + esc(job.status) + '">' + esc(job.status) + "</span>";
   $("cancel_job").hidden = !running;
   setButtonsDisabled(running);
+  if (job.status === "failed") {
+    renderAlert(job.error || {kind: "unknown", title: "Команда завершилась с ошибкой",
+      hint: "Подробности — в консоли выполнения ниже.", details: []});
+  } else {
+    clearAlert();
+  }
 }
 """
 
@@ -1016,13 +1348,13 @@ function renderActivity(s) {
   const logs = s.last_fetch || [];
   const alerts = s.alerts || [];
   let html = "<h3>Последние загрузки</h3>";
-  html += "<table><tr><th>#</th><th>Источник</th><th>Начало</th><th>Статус</th><th>Записей</th><th>Из кэша</th></tr>";
-  if (!logs.length) html += '<tr><td colspan="6" class="muted">Загрузок ещё не было.</td></tr>';
+  html += "<table><tr><th>#</th><th>Источник</th><th>Начало</th><th>Статус</th><th>Записей</th><th>Из кэша</th><th>Ошибка</th></tr>";
+  if (!logs.length) html += '<tr><td colspan="7" class="muted">Загрузок ещё не было.</td></tr>';
   logs.forEach((f) => {
     const cls = (f.status === "success") ? "pos" : "neg";
     html += "<tr><td>" + esc(f.id) + "</td><td>" + esc(f.source_code) + "</td><td>" + esc(f.started_at) +
       '</td><td class="' + cls + '">' + esc(f.status) + '</td><td class="num">' + (f.records_saved || 0) +
-      "</td><td>" + (f.from_cache ? "да" : "нет") + "</td></tr>";
+      "</td><td>" + (f.from_cache ? "да" : "нет") + '</td><td class="neg">' + esc(f.error_message || "") + "</td></tr>";
   });
   html += "</table>";
   html += "<h3>Алерты (" + alerts.length + ")</h3>";
@@ -1127,6 +1459,31 @@ async function loadLogs() {
 """
 
 HTML_JS += r"""
+async function loadNetcheck() {
+  $("netcheck").innerHTML = '<span class="muted">Проверяю доступность источников…</span>';
+  $("netcheck_meta").textContent = "";
+  try {
+    const data = await api("/api/netcheck");
+    const rows = (data.results || []).map((r) => {
+      const cls = r.reachable ? (r.ok ? "green" : "yellow") : "red";
+      const status = (r.status !== null && r.status !== undefined) ? ("HTTP " + r.status) : (r.error || "нет ответа");
+      return '<div class="ok-row"><span class="dot ' + cls + '"></span>' +
+        '<span class="name">' + esc(r.name) + "</span>" +
+        '<span class="' + (r.reachable ? "" : "neg") + '">' + esc(status) + "</span>" +
+        '<span class="meta">' + esc((r.elapsed_ms || 0) + " мс") + "<br>" + esc(r.url) + "</span></div>";
+    }).join("");
+    const summary = data.internet
+      ? '<span class="pos">Интернет есть: хотя бы один источник отвечает</span>'
+      : '<span class="neg">Интернета нет: ни один источник не отвечает</span>';
+    $("netcheck").innerHTML = summary + rows;
+    $("netcheck_meta").textContent = "проверено " + data.checked_at;
+  } catch (err) {
+    $("netcheck").innerHTML = '<span class="neg">' + esc(err.message) + "</span>";
+  }
+}
+"""
+
+HTML_JS += r"""
 async function loadSettings() {
   try {
     const tg = await api("/api/settings");
@@ -1207,6 +1564,13 @@ function wire() {
     code: $("cur_code").value, name: $("cur_name").value,
     symbol: $("cur_symbol").value, notes: $("cur_notes").value
   });
+  $("run_netcheck").onclick = loadNetcheck;
+  $("demo_offline").onclick = () => runAction("demo-offline");
+  $("demo_timeout").onclick = () => runAction("demo-timeout");
+  $("demo_format").onclick = () => runAction("demo-format");
+  $("demo_unknown_source").onclick = () => runAction("demo-unknown-source");
+  $("demo_bad_export").onclick = () => runAction("demo-bad-export");
+  $("demo_bad_telegram").onclick = () => runAction("demo-bad-telegram");
 }
 
 async function init() {
@@ -1216,6 +1580,7 @@ async function init() {
   loadReport();
   loadLogs();
   loadSettings();
+  loadNetcheck();
   if (s && s.active_job) {
     state.jobId = s.active_job.id;
     startPolling();
@@ -1306,6 +1671,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self._handle_logs(query)
             elif path == "/api/settings":
                 self._json(telegram_settings())
+            elif path == "/api/netcheck":
+                self._json(netcheck())
+            elif path.startswith("/demo/bad-frankfurter"):
+                # Демо «неожиданный формат ответа»: на любой запрос отдаём HTML вместо JSON
+                self._send(200, b"<html><body>not a json</body></html>", "text/html; charset=utf-8")
             else:
                 self._json({"error": "Не найдено"}, code=404)
         except Exception as exc:  # pragma: no cover - защита от неожиданных сбоев
@@ -1415,6 +1785,9 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8080, help="Порт (по умолчанию 8080).")
     parser.add_argument("--no-browser", action="store_true", help="Не открывать браузер автоматически.")
     args = parser.parse_args()
+
+    global PANEL_PORT
+    PANEL_PORT = args.port
 
     if not (ROOT / "config.yaml").exists():
         print(f"[ERROR] Не найден config.yaml в {ROOT}. Запустите панель из каталога проекта.", file=sys.stderr)

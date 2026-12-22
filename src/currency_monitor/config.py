@@ -114,6 +114,26 @@ def _parse_bool(value: str | bool | None, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return int(default)
+    try:
+        return int(raw)
+    except ValueError:
+        return int(default)
+
+
 def load_settings(config_path: str | Path | None = None) -> Settings:
     """Загрузить настройки из YAML-файла с переопределением через переменные окружения."""
     load_dotenv()
@@ -144,6 +164,22 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
 
     log_level = os.getenv("CURRENCY_MONITOR_LOG_LEVEL", str(app_raw.get("log_level", "INFO"))).upper()
     db_path_str = os.getenv("CURRENCY_MONITOR_DB_PATH", str(db_raw.get("path", "data/currency_monitor.db")))
+    http_timeout = _env_float("CURRENCY_MONITOR_HTTP_TIMEOUT", float(http_raw.get("timeout_seconds", 15.0)))
+    http_retries = _env_int("CURRENCY_MONITOR_HTTP_RETRIES", int(http_raw.get("max_retries", 3)))
+    http_backoff = _env_float("CURRENCY_MONITOR_HTTP_BACKOFF", float(http_raw.get("backoff_factor", 1.5)))
+    cache_dir_str = os.getenv("CURRENCY_MONITOR_CACHE_DIR", str(cache_raw.get("directory", "data/cache")))
+    cache_enabled = _parse_bool(
+        os.getenv("CURRENCY_MONITOR_CACHE_ENABLED"), bool(cache_raw.get("enabled", True))
+    )
+    frankfurter_url = os.getenv(
+        "CURRENCY_MONITOR_FRANKFURTER_URL", str(frank_raw.get("base_url", "https://api.frankfurter.dev/v1"))
+    )
+    cbr_html_url = os.getenv(
+        "CURRENCY_MONITOR_CBR_HTML_URL", str(cbr_raw.get("html_url", "https://www.cbr.ru/currency_base/daily/"))
+    )
+    cbr_xml_url = os.getenv(
+        "CURRENCY_MONITOR_CBR_XML_URL", str(cbr_raw.get("xml_url", "https://www.cbr.ru/scripts/XML_daily.asp"))
+    )
 
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", str(tg_raw.get("bot_token", "")))
     tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", str(tg_raw.get("chat_id", "")))
@@ -165,27 +201,27 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
             migrations_dir=_resolve_path(project_root, str(db_raw.get("migrations_dir", "migrations"))),
         ),
         http=HttpConfig(
-            timeout_seconds=float(http_raw.get("timeout_seconds", 15.0)),
-            max_retries=int(http_raw.get("max_retries", 3)),
-            backoff_factor=float(http_raw.get("backoff_factor", 1.5)),
+            timeout_seconds=http_timeout,
+            max_retries=http_retries,
+            backoff_factor=http_backoff,
             user_agent=str(http_raw.get("user_agent", "CurrencyMonitor/1.0")),
         ),
         cache=CacheConfig(
-            enabled=bool(cache_raw.get("enabled", True)),
-            directory=_resolve_path(project_root, str(cache_raw.get("directory", "data/cache"))),
+            enabled=cache_enabled,
+            directory=_resolve_path(project_root, cache_dir_str),
             ttl_seconds=int(cache_raw.get("ttl_seconds", 3600)),
         ),
         sources=SourcesConfig(
             frankfurter=FrankfurterSourceConfig(
                 enabled=bool(frank_raw.get("enabled", True)),
-                base_url=str(frank_raw.get("base_url", "https://api.frankfurter.dev/v1")).rstrip("/"),
+                base_url=str(frankfurter_url).rstrip("/"),
                 base_currency=str(frank_raw.get("base_currency", "EUR")).upper(),
             ),
             cbr=CbrSourceConfig(
                 enabled=bool(cbr_raw.get("enabled", True)),
                 mode=str(cbr_raw.get("mode", "html")).lower(),
-                html_url=str(cbr_raw.get("html_url", "https://www.cbr.ru/currency_base/daily/")),
-                xml_url=str(cbr_raw.get("xml_url", "https://www.cbr.ru/scripts/XML_daily.asp")),
+                html_url=str(cbr_html_url),
+                xml_url=str(cbr_xml_url),
                 base_currency=str(cbr_raw.get("base_currency", "RUB")).upper(),
             ),
         ),

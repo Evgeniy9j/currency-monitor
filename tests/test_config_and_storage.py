@@ -48,6 +48,48 @@ telegram:
     assert settings.telegram.chat_id == "424242"
 
 
+def test_load_settings_env_overrides_for_http_cache_and_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        """
+http:
+  timeout_seconds: 15
+  max_retries: 3
+  backoff_factor: 1.5
+cache:
+  enabled: true
+  directory: "data/cache"
+sources:
+  frankfurter:
+    base_url: "https://api.frankfurter.dev/v1"
+  cbr:
+    html_url: "https://www.cbr.ru/currency_base/daily/"
+    xml_url: "https://www.cbr.ru/scripts/XML_daily.asp"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CURRENCY_MONITOR_HTTP_TIMEOUT", "2.5")
+    monkeypatch.setenv("CURRENCY_MONITOR_HTTP_RETRIES", "1")
+    monkeypatch.setenv("CURRENCY_MONITOR_HTTP_BACKOFF", "0.25")
+    monkeypatch.setenv("CURRENCY_MONITOR_CACHE_DIR", "tmp_cache")
+    monkeypatch.setenv("CURRENCY_MONITOR_CACHE_ENABLED", "false")
+    monkeypatch.setenv("CURRENCY_MONITOR_FRANKFURTER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("CURRENCY_MONITOR_CBR_HTML_URL", "http://127.0.0.1:9/cbr")
+    monkeypatch.setenv("CURRENCY_MONITOR_CBR_XML_URL", "http://127.0.0.1:9/xml")
+
+    settings = load_settings(cfg_file)
+    assert settings.http.timeout_seconds == 2.5
+    assert settings.http.max_retries == 1
+    assert settings.http.backoff_factor == 0.25
+    assert settings.cache.enabled is False
+    assert settings.cache.directory == (tmp_path / "tmp_cache").resolve()
+    assert settings.sources.frankfurter.base_url == "http://127.0.0.1:9"
+    assert settings.sources.cbr.html_url == "http://127.0.0.1:9/cbr"
+    assert settings.sources.cbr.xml_url == "http://127.0.0.1:9/xml"
+
+
 def test_setup_logging_creates_log_file(tmp_path: Path) -> None:
     log_file = tmp_path / "logs" / "app.log"
     logger = setup_logging(level="INFO", log_file=log_file)
